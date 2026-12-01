@@ -3,9 +3,7 @@ package com.mschiller890.vinyl.client.media;
 /**
  * Immutable snapshot of metadata for a single media session.
  *
- * <p>Captured from the Windows Global System Media Transport Controls
- * (GSMTC) API and passed to listeners whenever the active session's
- * metadata or playback state changes.</p>
+ * Passed to listeners when the active session or playback state changes.
  */
 public final class MediaMetadata {
 

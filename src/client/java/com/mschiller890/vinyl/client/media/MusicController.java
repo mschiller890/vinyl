@@ -2,87 +2,66 @@ package com.mschiller890.vinyl.client.media;
 
 import com.mschiller890.vinyl.client.hud.VinylHud;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.toasts.SystemToast;
+import net.minecraft.network.chat.Component;
 
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
-/**
- * Singleton orchestrator for the Windows media integration. (big words huh)
- *
- * <p>Responsibilities:</p>
- * <ul>
- *   <li>Owns a background daemon thread that polls the active GSMTC session
- *       at a low frequency (~2&nbsp;Hz) and pushes metadata updates to the
- *       HUD on the Minecraft client thread.</li>
- *   <li>Implements {@link MediaButtonHandler} so the inventory-screen buttons
- *       can drive playback. Transport commands are sent through the GSMTC
- *       session when available, and fall back to global media key events
- *       otherwise.</li>
- *   <li>Manages the lifecycle of the {@link WindowsMediaTransport} host
- *       process and restarts it if it dies.</li>
- * </ul>
- *
- * <p>The controller is intentionally tolerant of failure: if the GSMTC
- * host cannot start (e.g. on a system without the required Windows
- * runtime, or while running outside Windows), it degrades to media-key
- * transport control and shows a "no metadata" state on the HUD.</p>
- */
 public final class MusicController implements MediaButtonHandler {
-
+    private static final SystemToast.SystemToastId MISSING_PLAYERCTL_TOAST = new SystemToast.SystemToastId(8000);
     private static final MusicController INSTANCE = new MusicController();
 
-    private static final long POLL_INTERVAL_MS = 500L;
-    private static final long RESTART_BACKOFF_MS = 5000L;
-
-    private final AtomicBoolean running = new AtomicBoolean(false);
     private final CopyOnWriteArrayList<MediaSessionListener> listeners = new CopyOnWriteArrayList<>();
-    private final WindowsMediaTransport transport = new WindowsMediaTransport();
-
-    private Thread pollThread;
-    private volatile boolean usingFallback = false;
-    private volatile MediaMetadata lastMetadata;
-    private volatile boolean transportAvailable = false;
+    private final MediaTransport transport = createTransport();
+    private volatile ScheduledExecutorService worker;
+    private MediaMetadata lastMetadata;
 
     private MusicController() {
+    }
+
+    private static MediaTransport createTransport() {
+        String os = System.getProperty("os.name", "");
+        if (os.startsWith("Windows")) {
+            return new WindowsMediaTransport();
+        }
+        return os.equals("Linux") ? new LinuxMediaTransport(MusicController::showMissingPlayerctl) : null;
+    }
+
+    private static void showMissingPlayerctl() {
+        Minecraft client = Minecraft.getInstance();
+        client.execute(() -> SystemToast.add(client.gui.toastManager(), MISSING_PLAYERCTL_TOAST,
+                Component.literal("Vinyl: playerctl missing"),
+                Component.literal("Install playerctl, then restart Minecraft.")));
     }
 
     public static MusicController getInstance() {
         return INSTANCE;
     }
 
-    // idk how to make regions in vscode
-    /* Lifecycle */
-
-    public void initialize() {
-        if (!running.compareAndSet(false, true)) {
+    public synchronized void initialize() {
+        if (worker != null || transport == null) {
             return;
         }
-        System.out.println("[Vinyl] MusicController initializing...");
-        transportAvailable = transport.start();
-        usingFallback = !transportAvailable;
-        System.out.println("[Vinyl] GSMTC transport available: " + transportAvailable
-                + (usingFallback ? " (using media-key fallback)" : ""));
-
-        pollThread = new Thread(this::pollLoop, "Vinyl-MediaPoll");
-        pollThread.setDaemon(true);
-        pollThread.start();
+        worker = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "Vinyl-Media");
+            thread.setDaemon(true);
+            return thread;
+        });
+        worker.scheduleWithFixedDelay(this::poll, 0, 500, TimeUnit.MILLISECONDS);
     }
 
-    public void shutdown() {
-        if (!running.compareAndSet(true, false)) {
-            return;
+    public synchronized void shutdown() {
+        ScheduledExecutorService executor = worker;
+        worker = null;
+        if (executor != null) {
+            executor.shutdownNow();
+            transport.close();
         }
-        transport.stop();
-        Thread t = pollThread;
-        pollThread = null;
-        if (t != null) {
-            t.interrupt();
-        }
-        // Clear the HUD.
-        Minecraft.getInstance().execute(() -> VinylHud.setSong("", ""));
     }
-
-    /* Listeners */
 
     public void addListener(MediaSessionListener listener) {
         listeners.addIfAbsent(listener);
@@ -92,102 +71,56 @@ public final class MusicController implements MediaButtonHandler {
         listeners.remove(listener);
     }
 
-    /* MediaButtonHandler */
-
     @Override
     public void previous() {
-        if (transportAvailable) {
-            transport.sendPrevious();
-        }
-        // Always also send the media key -- this covers apps that don't
-        // honor GSMTC transport commands (e.g. some Firefox configurations)
-        // and ensures the button "feels" responsive even when the GSMTC
-        // session is stale.
-        MediaKeySender.sendPrevious();
+        submit(MediaTransport.Command.PREVIOUS);
     }
 
     @Override
     public void playPause() {
-        if (transportAvailable) {
-            // GSMTC doesn't expose a single "toggle" -- we read the current
-            // state and send the matching play/pause command.
-            MediaMetadata current = lastMetadata;
-            if (current != null && current.playbackState() == MediaMetadata.PlaybackState.PLAYING) {
-                transport.sendPause();
-            } else {
-                transport.sendPlay();
-            }
-        }
-        MediaKeySender.sendPlayPause();
+        submit(MediaTransport.Command.PLAY_PAUSE);
     }
 
     @Override
     public void next() {
-        if (transportAvailable) {
-            transport.sendNext();
+        submit(MediaTransport.Command.NEXT);
+    }
+
+    private void submit(MediaTransport.Command command) {
+        ScheduledExecutorService executor = worker;
+        if (executor == null) {
+            return;
         }
-        MediaKeySender.sendNext();
-    }
-
-    @Override
-    public boolean isUsingFallback() {
-        return usingFallback;
-    }
-
-    /* Polling */
-
-    private void pollLoop() {
-        while (running.get()) {
-            try {
-                if (!transport.isAlive()) {
-                    // Host died -- try to restart it.
-                    transport.stop();
-                    transportAvailable = transport.start();
-                    usingFallback = !transportAvailable;
-                    if (!transportAvailable) {
-                        Thread.sleep(RESTART_BACKOFF_MS);
-                        continue;
-                    }
+        try {
+            executor.execute(() -> {
+                try {
+                    transport.control(command);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
-
-                MediaMetadata metadata = transport.query();
-                if (metadata == null) {
-                    // Communication hiccup -- leave HUD as-is and retry next tick.
-                    Thread.sleep(POLL_INTERVAL_MS);
-                    continue;
-                }
-
-                if (!metadata.equals(lastMetadata)) {
-                    lastMetadata = metadata;
-                    System.out.println("[Vinyl] Media update: " + metadata.title()
-                            + " / " + metadata.artist() + " / " + metadata.playbackState());
-                    notifyListeners(metadata);
-                    updateHud(metadata);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (Throwable t) {
-                // Never let the poll loop die from an unexpected exception.
-                System.err.println("[Vinyl] Media poll error: " + t.getMessage());
-            }
-
-            try {
-                Thread.sleep(POLL_INTERVAL_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The client is shutting down.
         }
     }
 
-    private void notifyListeners(MediaMetadata metadata) {
-        for (MediaSessionListener listener : listeners) {
-            try {
-                listener.onSessionChanged(metadata);
-            } catch (Throwable t) {
-                System.err.println("[Vinyl] Listener threw: " + t.getMessage());
+    private void poll() {
+        try {
+            MediaMetadata metadata = transport.query();
+            if (metadata.equals(lastMetadata)) {
+                return;
             }
+            lastMetadata = metadata;
+            for (MediaSessionListener listener : listeners) {
+                try {
+                    listener.onSessionChanged(metadata);
+                } catch (RuntimeException e) {
+                    System.err.println("[Vinyl] Media listener failed: " + e);
+                }
+            }
+            updateHud(metadata);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -197,20 +130,19 @@ public final class MusicController implements MediaButtonHandler {
             return;
         }
         mc.execute(() -> {
+            if (worker == null) {
+                return;
+            }
             if (!metadata.hasContent()) {
                 if (metadata.playbackState() == MediaMetadata.PlaybackState.CLOSED) {
-                    VinylHud.setSong("No song playing", "Is a streaming service running?");
+                    VinylHud.setSong("No song playing", "Start playback in a supported media app.");
                 } else {
                     VinylHud.setSong("", "");
                 }
                 return;
             }
-            String title = metadata.title();
-            String artist = metadata.artist();
-            if (artist == null || artist.isBlank()) {
-                artist = metadata.sourceAppId() != null ? metadata.sourceAppId() : "";
-            }
-            VinylHud.setSong(title, artist);
+            String artist = metadata.artist().isBlank() ? metadata.sourceAppId() : metadata.artist();
+            VinylHud.setSong(metadata.title(), artist);
         });
     }
 }

@@ -12,10 +12,10 @@ public class VinylClient implements ClientModInitializer {
     public void onInitializeClient() {
         VinylHud.initialize();
         VinylInventoryControls.initialize();
-        MusicController.getInstance().initialize();
 
-        // Tear down the GSMTC host process when the client closes so we
-        // don't leave a stray PowerShell process behind.
+        ClientLifecycleEvents.CLIENT_STARTED.register(client ->
+                MusicController.getInstance().initialize());
+
         ClientLifecycleEvents.CLIENT_STOPPING.register(client ->
                 MusicController.getInstance().shutdown());
     }
